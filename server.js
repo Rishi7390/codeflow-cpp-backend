@@ -10,9 +10,11 @@ const JUDGE0_URL = (
   process.env.JUDGE0_API_URL || "https://ce.judge0.com"
 ).replace(/\/+$/, "");
 
-// -------------------------------
+const LANGUAGE_ID = 54;
+
+// ==========================================
 // MIDDLEWARE
-// -------------------------------
+// ==========================================
 
 app.use(cors({
   origin: process.env.ALLOWED_ORIGIN || "*",
@@ -20,18 +22,16 @@ app.use(cors({
   allowedHeaders: ["Content-Type"]
 }));
 
-app.use(express.json({
-  limit: "100kb"
-}));
+app.use(express.json({ limit: "100kb" }));
 
-// -------------------------------
+// ==========================================
 // JUDGE0 HEADERS
-// -------------------------------
+// ==========================================
 
 function judgeHeaders() {
-
   const headers = {
-    "Content-Type": "application/json"
+    "Content-Type": "application/json",
+    "Accept": "application/json"
   };
 
   if (process.env.JUDGE0_AUTH_TOKEN) {
@@ -42,380 +42,288 @@ function judgeHeaders() {
   return headers;
 }
 
-// -------------------------------
-// ERROR HANDLER
-// -------------------------------
+// ==========================================
+// SAFE JUDGE0 REQUEST
+// ==========================================
 
-function getErrorDetails(error) {
+async function judgeRequest(url, options = {}) {
+  let response;
 
-  return {
-    message: error.message,
-    code: error.cause?.code || "UNKNOWN",
-    cause: error.cause?.message || null
-  };
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers: {
+        ...judgeHeaders(),
+        ...(options.headers || {})
+      },
+      signal: AbortSignal.timeout(20000)
+    });
+  } catch (error) {
+    throw new Error(
+      "Could not connect to Judge0: " +
+      error.message
+    );
+  }
 
+  const raw = await response.text();
+
+  const contentType =
+    response.headers.get("content-type") || "";
+
+  // Never blindly parse HTML as JSON.
+  if (
+    !contentType.toLowerCase().includes("json") ||
+    !raw.trim().startsWith("{")
+  ) {
+    throw new Error(
+      "Judge0 returned a non-JSON response.\n" +
+      "HTTP Status: " + response.status + "\n" +
+      "Content-Type: " + contentType + "\n" +
+      "Response URL: " + response.url + "\n" +
+      "Response Preview: " + raw.slice(0, 700)
+    );
+  }
+
+  let data;
+
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      "Judge0 returned invalid JSON. HTTP " +
+      response.status
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      "Judge0 API Error: HTTP " +
+      response.status + "\n" +
+      JSON.stringify(data)
+    );
+  }
+
+  return data;
 }
 
-// -------------------------------
+// ==========================================
 // HOME ROUTE
-// -------------------------------
+// ==========================================
 
 app.get("/", (req, res) => {
-
   res.json({
     success: true,
     message: "CodeFlow C++ Backend is running!",
     language: "C++17",
     compiler: "Judge0",
-    version: "1.0.1"
+    version: "2.0.0"
   });
-
 });
 
-// -------------------------------
-// COMPILER HEALTH CHECK
-// -------------------------------
+// ==========================================
+// BACKEND HEALTH
+// ==========================================
+
+app.get("/api/health", (req, res) => {
+  res.json({
+    success: true,
+    backend: "working",
+    message: "CodeFlow backend is online."
+  });
+});
+
+// ==========================================
+// JUDGE0 COMPILER HEALTH
+// ==========================================
 
 app.get("/api/compiler-health", async (req, res) => {
-
   try {
-
-    const response = await fetch(
-      `${JUDGE0_URL}/about`,
-      {
-        method: "GET",
-        headers: judgeHeaders(),
-        signal: AbortSignal.timeout(10000)
-      }
+    const data = await judgeRequest(
+      JUDGE0_URL + "/about"
     );
 
-    const body = await response.text();
+    console.log("Judge0 connection successful:", data);
 
-    console.log(
-      "Judge0 health status:",
-      response.status
-    );
-
-    res.status(response.ok ? 200 : 502).json({
-
+    res.json({
+      success: true,
       backend: "working",
-
-      compiler: response.ok
-        ? "reachable"
-        : "error",
-
-      compilerHttpStatus: response.status,
-
-      compilerResponse: body
-
+      compiler: "reachable",
+      compilerVersion: data.version,
+      compilerHomepage: data.homepage
     });
 
   } catch (error) {
-
-    console.error(
-      "Judge0 health check failed:",
-      getErrorDetails(error)
-    );
+    console.error("Compiler health error:", error.message);
 
     res.status(502).json({
-
+      success: false,
       backend: "working",
-
       compiler: "unreachable",
-
-      error: error.message,
-
-      errorCode:
-        error.cause?.code || "UNKNOWN",
-
-      details:
-        error.cause?.message || null
-
+      error: error.message
     });
-
   }
-
 });
 
-// -------------------------------
+// ==========================================
 // SUBMIT C++ CODE
-// -------------------------------
+// ==========================================
 
 app.post("/api/submissions", async (req, res) => {
-
   try {
-
     const {
       source_code,
       stdin = ""
     } = req.body || {};
 
-    // Validate source code
-
     if (
       typeof source_code !== "string" ||
       !source_code.trim()
     ) {
-
       return res.status(400).json({
-
         success: false,
-
-        error: "Please provide valid C++ source code."
-
+        error: "Please enter valid C++ code."
       });
-
     }
-
-    // Validate custom input
 
     if (
       typeof stdin !== "string" ||
       source_code.length > 50000 ||
       stdin.length > 10000
     ) {
-
       return res.status(400).json({
-
         success: false,
-
         error: "Code or input exceeds the allowed size."
-
       });
-
     }
 
-    console.log(
-      "Submitting C++ program to Judge0..."
-    );
+    console.log("================================");
+    console.log("New C++ submission received");
+    console.log("Sending code to Judge0...");
+    console.log("================================");
 
-    // Send code to Judge0
-
-    const response = await fetch(
-
-      `${JUDGE0_URL}/submissions?base64_encoded=false&wait=false`,
-
+    const data = await judgeRequest(
+      JUDGE0_URL +
+      "/submissions/?base64_encoded=false&wait=false",
       {
-
         method: "POST",
-
-        headers: judgeHeaders(),
-
         body: JSON.stringify({
-
           source_code: source_code,
-
-          language_id: 54,
-
+          language_id: LANGUAGE_ID,
           stdin: stdin,
-
           cpu_time_limit: 5,
-
           wall_time_limit: 10,
-
           memory_limit: 128000
-
-        }),
-
-        signal: AbortSignal.timeout(15000)
-
+        })
       }
-
     );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-
-      console.error(
-        "Judge0 submission error:",
-        data
-      );
-
-      return res.status(response.status).json({
-
-        success: false,
-
-        error: "Judge0 rejected the submission.",
-
-        details: data
-
-      });
-
-    }
 
     if (!data.token) {
-
       throw new Error(
         "Judge0 did not return a submission token."
       );
-
     }
 
-    console.log(
-      "Submission successful:",
-      data.token
-    );
+    console.log("Submission token:", data.token);
 
-    res.status(201).json({
-
+    return res.status(201).json({
       success: true,
-
       token: data.token,
-
-      message: "C++ code submitted successfully."
-
+      message: "Code submitted successfully."
     });
 
   } catch (error) {
+    console.error("SUBMISSION ERROR:", error.message);
 
-    console.error(
-      "Submission failed:",
-      getErrorDetails(error)
-    );
-
-    res.status(502).json({
-
+    return res.status(502).json({
       success: false,
-
-      error: "Unable to connect to the compiler service.",
-
-      details: getErrorDetails(error)
-
+      error: "Unable to submit code to Judge0.",
+      details: error.message
     });
-
   }
-
 });
 
-// -------------------------------
+// ==========================================
 // GET EXECUTION RESULT
-// -------------------------------
+// ==========================================
 
-app.get(
-  "/api/submissions/:token",
-  async (req, res) => {
+app.get("/api/submissions/:token", async (req, res) => {
+  try {
+    const token = req.params.token;
 
-    try {
-
-      const token = req.params.token;
-
-      // Validate token
-
-      if (
-        !/^[a-zA-Z0-9-]+$/.test(token)
-      ) {
-
-        return res.status(400).json({
-
-          success: false,
-
-          error: "Invalid submission token."
-
-        });
-
-      }
-
-      // Request result from Judge0
-
-      const response = await fetch(
-
-        `${JUDGE0_URL}/submissions/${encodeURIComponent(token)}?base64_encoded=false`,
-
-        {
-
-          method: "GET",
-
-          headers: judgeHeaders(),
-
-          signal: AbortSignal.timeout(15000)
-
-        }
-
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-
-        console.error(
-          "Judge0 result error:",
-          data
-        );
-
-        return res.status(response.status).json({
-
-          success: false,
-
-          error: "Unable to retrieve execution result.",
-
-          details: data
-
-        });
-
-      }
-
-      // Return actual execution information
-
-      res.json({
-
-        success: true,
-
-        token: data.token,
-
-        status: data.status,
-
-        stdout: data.stdout,
-
-        stderr: data.stderr,
-
-        compile_output: data.compile_output,
-
-        message: data.message,
-
-        time: data.time,
-
-        memory: data.memory
-
-      });
-
-    } catch (error) {
-
-      console.error(
-        "Result retrieval failed:",
-        getErrorDetails(error)
-      );
-
-      res.status(502).json({
-
+    if (!/^[a-zA-Z0-9-]+$/.test(token)) {
+      return res.status(400).json({
         success: false,
-
-        error: "Unable to retrieve compiler result.",
-
-        details: getErrorDetails(error)
-
+        error: "Invalid submission token."
       });
-
     }
 
+    const data = await judgeRequest(
+      JUDGE0_URL +
+      "/submissions/" +
+      encodeURIComponent(token) +
+      "?base64_encoded=false",
+      {
+        method: "GET"
+      }
+    );
+
+    return res.json({
+      success: true,
+      token: data.token,
+      status: data.status,
+      stdout: data.stdout,
+      stderr: data.stderr,
+      compile_output: data.compile_output,
+      message: data.message,
+      time: data.time,
+      memory: data.memory
+    });
+
+  } catch (error) {
+    console.error("RESULT ERROR:", error.message);
+
+    return res.status(502).json({
+      success: false,
+      error: "Unable to retrieve execution result.",
+      details: error.message
+    });
   }
+});
 
-);
+// ==========================================
+// UNKNOWN API ROUTES
+// ==========================================
 
-// -------------------------------
-// SERVER START
-// -------------------------------
+app.use("/api", (req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "API endpoint not found.",
+    path: req.originalUrl
+  });
+});
+
+// ==========================================
+// GLOBAL ERROR HANDLER
+// ==========================================
+
+app.use((error, req, res, next) => {
+  console.error("SERVER ERROR:", error);
+
+  res.status(500).json({
+    success: false,
+    error: "Internal backend error."
+  });
+});
+
+// ==========================================
+// START SERVER
+// ==========================================
 
 app.listen(PORT, "0.0.0.0", () => {
-
   console.log("--------------------------------");
-
-  console.log("CodeFlow Backend Started");
-
+  console.log("CODEFLOW BACKEND STARTED");
   console.log("Port:", PORT);
-
   console.log("Judge0 URL:", JUDGE0_URL);
-
+  console.log("Language: C++17");
   console.log("--------------------------------");
-
 });
